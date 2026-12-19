@@ -2,8 +2,6 @@ module github.com/taigrr/piper
 
 go 1.27.3
 
-toolchain go1.27.3
-
 require (
 	github.com/charmbracelet/fang v1.0.0
 	github.com/nats-io/nats.go v1.54.0

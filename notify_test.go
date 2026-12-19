@@ -198,3 +198,67 @@ func TestPublishSyncPreservesContextErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestPublishSyncReleasesAttemptContexts(t *testing.T) {
+	parent, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	type contextKey struct{}
+	parent = context.WithValue(parent, contextKey{}, "request metadata")
+	var attempts []context.Context
+	requester := fakeSyncRequester{
+		request: func(ctx context.Context, subject string, data []byte) (*nats.Msg, error) {
+			if len(attempts) > 0 && attempts[len(attempts)-1].Err() != context.Canceled {
+				t.Fatal("previous attempt was not canceled before retry")
+			}
+			if ctx.Err() != nil {
+				t.Fatalf("new attempt already done: %v", ctx.Err())
+			}
+			if ctx.Value(contextKey{}) != "request metadata" {
+				t.Fatal("attempt lost parent context values")
+			}
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) > 2*time.Second {
+				t.Fatal("attempt is not bounded by the request timeout")
+			}
+			attempts = append(attempts, ctx)
+			if len(attempts) == 1 {
+				return nil, fmt.Errorf("request expired: %w", context.DeadlineExceeded)
+			}
+			return &nats.Msg{}, nil
+		},
+	}
+	if err := publishSync(parent, requester, "piper.jobs", []byte("hello"), time.Minute); err != nil {
+		t.Fatalf("publishSync() = %v", err)
+	}
+	if len(attempts) != 2 {
+		t.Fatalf("attempt count = %d, want 2", len(attempts))
+	}
+	for index, attempt := range attempts {
+		if attempt.Err() != context.Canceled {
+			t.Errorf("attempt %d remains active after return", index)
+		}
+	}
+	if parent.Err() != nil {
+		t.Fatalf("publishSync canceled caller context: %v", parent.Err())
+	}
+}
+
+func TestPublishSyncCancellationDuringRequestStopsRetries(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls := 0
+	requester := fakeSyncRequester{
+		request: func(attempt context.Context, subject string, data []byte) (*nats.Msg, error) {
+			calls++
+			cancel()
+			<-attempt.Done()
+			return nil, fmt.Errorf("request interrupted: %w", attempt.Err())
+		},
+	}
+	if err := publishSync(ctx, requester, "piper.jobs", nil, time.Minute); !errors.Is(err, context.Canceled) {
+		t.Fatalf("publishSync() = %v, want cancellation", err)
+	}
+	if calls != 1 {
+		t.Fatalf("request count = %d, want 1", calls)
+	}
+}
